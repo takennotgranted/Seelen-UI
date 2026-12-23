@@ -1,0 +1,61 @@
+name: Darkstar build
+
+# Private-use build for one PC (x64 only). Publishes nothing: the result is a workflow artifact.
+on:
+  push:
+    branches: [darkstar]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: darkstar-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup
+        with:
+          rust-targets: x86_64-pc-windows-msvc
+          cache-key-prefix: rust-build-x86_64-pc-windows-msvc
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      # Seelen refuses to compile without a signing key. This one exists only inside this job, so the
+      # result proves the build works but will not pass Seelen's own start-up check.
+      - name: Make a throwaway signing key
+        shell: bash
+        run: |
+          npx tauri signer generate --ci -p throwaway -w "$RUNNER_TEMP/test.key" > /dev/null
+          echo "::add-mask::$(cat "$RUNNER_TEMP/test.key")"
+          echo "TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/test.key")" >> "$GITHUB_ENV"
+          echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=throwaway" >> "$GITHUB_ENV"
+
+      - name: Build Hook DLL
+        run: cargo build --release --target $env:TARGET -p sluhk
+
+      - name: Build
+        run: npx tauri build --ci --verbose --no-bundle --target $env:TARGET
+
+      - name: Bundle installer
+        run: npx tauri bundle --ci --verbose --target $env:TARGET --bundles nsis --no-sign
+
+      - name: Hashes
+        shell: pwsh
+        run: Get-ChildItem "target/$env:TARGET/release/*.exe","target/$env:TARGET/release/*.dll","target/$env:TARGET/release/bundle/nsis/*.exe" | Get-FileHash | Format-Table Hash,Path -AutoSize | Out-String -Width 220
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seelen-darkstar-x64
+          retention-days: 14
+          path: |
+            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            target/x86_64-pc-windows-msvc/release/SHA256SUMS
