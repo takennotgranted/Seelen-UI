@@ -169,10 +169,10 @@ index 5c409229..cde93f82 100644
  </video>
  
 diff --git a/src/background/utils/updater.rs b/src/background/utils/updater.rs
-index 2cab30a6..e9305e4c 100644
+index 2cab30a6..8d2907be 100644
 --- a/src/background/utils/updater.rs
 +++ b/src/background/utils/updater.rs
-@@ -11,8 +11,15 @@ use crate::{
+@@ -11,8 +11,11 @@ use crate::{
  
  pub static SIGN_PUB_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ4QjU1RUI0NEM0NzBERUIKUldUckRVZE10RjYxU0lpaERvdklYL05DVlg0Sk9EVngvaEgzZjMvU1NNemJTZXZ1K0dNVXU3ZkQK";
  
@@ -181,11 +181,7 @@ index 2cab30a6..e9305e4c 100644
 +
  pub async fn check_for_updates() -> Result<Option<Update>> {
 -    if tauri::is_dev() || has_fixed_runtime() || is_running_as_appx() {
-+    if !OFFICIAL_UPDATES_ENABLED
-+        || tauri::is_dev()
-+        || has_fixed_runtime()
-+        || is_running_as_appx()
-+    {
++    if !OFFICIAL_UPDATES_ENABLED || tauri::is_dev() || has_fixed_runtime() || is_running_as_appx() {
          return Ok(None);
      }
  
@@ -583,19 +579,22 @@ index ce6f2e44..33b22bf4 100644
      /// and no shortcut is triggered until the recording finishes, reported through `on_event`.
      fn start_recording<F>(&self, on_event: F) -> Result<()>
 diff --git a/src/service/modules/lifecycle/application/mod.rs b/src/service/modules/lifecycle/application/mod.rs
-index c2f35b55..e7f7a2ce 100644
+index c2f35b55..cbb4cd7e 100644
 --- a/src/service/modules/lifecycle/application/mod.rs
 +++ b/src/service/modules/lifecycle/application/mod.rs
-@@ -3,7 +3,7 @@ mod windows;
+@@ -3,7 +3,10 @@ mod windows;
  
  use std::sync::LazyLock;
  
 -use crate::{log_error, modules::app_management::AppManager};
-+use crate::{log_error, modules::{app_management::AppManager, hotkeys::HotkeysManager, taskbar::TaskbarManager}};
++use crate::{
++    log_error,
++    modules::{app_management::AppManager, hotkeys::HotkeysManager, taskbar::TaskbarManager},
++};
  
  use super::domain::{LifecycleEvent, LifecycleSystem};
  
-@@ -38,7 +38,11 @@ impl LifecycleManager {
+@@ -38,7 +41,11 @@ impl LifecycleManager {
      fn onplatform_event(event: LifecycleEvent) {
          match event {
              LifecycleEvent::Suspending => AppManager::instance().on_system_suspend(),
