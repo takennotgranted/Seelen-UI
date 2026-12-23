@@ -13,6 +13,54 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  checks:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # Our changes live as patches in darkstar/, so they can be carried onto later releases.
+      - name: Apply our changes
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git clone -q https://github.com/Seelen-Inc/windows-keyboard-hook.git libs/win-hotkeys
+          git -C libs/win-hotkeys checkout -q 9123179fab1aa932a3eccc7c19848f3435989154
+          git -C libs/win-hotkeys apply --verbose "$PWD/darkstar/win-hotkeys.patch"
+          rm -rf libs/win-hotkeys/.git libs/win-hotkeys/benches libs/win-hotkeys/examples libs/win-hotkeys/tests
+          git apply --verbose darkstar/seelen.patch
+
+      - uses: ./.github/actions/setup
+        with:
+          rust-components: rustfmt
+          cache-key-prefix: rust-test
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Type check
+        run: npm run type-check
+
+      - name: Frontend tests
+        if: ${{ !cancelled() }}
+        run: npm run test
+
+      - name: Shortcut library tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p win-hotkeys --lib
+
+      - name: Rust tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked
+
+      - name: Formatting
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          cargo fmt -- --check
+          npx dprint check
+
   build:
     runs-on: windows-2025
     timeout-minutes: 120
@@ -20,6 +68,17 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
+
+      # Our changes live as patches in darkstar/, so they can be carried onto later releases.
+      - name: Apply our changes
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git clone -q https://github.com/Seelen-Inc/windows-keyboard-hook.git libs/win-hotkeys
+          git -C libs/win-hotkeys checkout -q 9123179fab1aa932a3eccc7c19848f3435989154
+          git -C libs/win-hotkeys apply --verbose "$PWD/darkstar/win-hotkeys.patch"
+          rm -rf libs/win-hotkeys/.git libs/win-hotkeys/benches libs/win-hotkeys/examples libs/win-hotkeys/tests
+          git apply --verbose darkstar/seelen.patch
 
       - uses: ./.github/actions/setup
         with:
