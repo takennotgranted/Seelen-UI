@@ -88,15 +88,26 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
-      # Seelen refuses to compile without a signing key. This one exists only inside this job, so the
-      # result proves the build works but will not pass Seelen's own start-up check.
-      - name: Make a throwaway signing key
+      # At start-up Seelen checks its own files against a signature and a public key compiled into it.
+      # The key pair is made here for each build and its public half goes into the source, so the
+      # result passes that check and no private key is stored anywhere. Official updates are off in
+      # this build, so nothing else needs the key.
+      - name: Make a signing key for this build
         shell: bash
         run: |
-          npx tauri signer generate --ci -p throwaway -w "$RUNNER_TEMP/test.key" > /dev/null
-          echo "::add-mask::$(cat "$RUNNER_TEMP/test.key")"
-          echo "TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/test.key")" >> "$GITHUB_ENV"
-          echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=throwaway" >> "$GITHUB_ENV"
+          npx tauri signer generate --ci -p one-build-only -w "$RUNNER_TEMP/build.key" > /dev/null
+          echo "::add-mask::$(cat "$RUNNER_TEMP/build.key")"
+          echo "TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/build.key")" >> "$GITHUB_ENV"
+          echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=one-build-only" >> "$GITHUB_ENV"
+          new="$(tr -d '\r\n' < "$RUNNER_TEMP/build.key.pub")"
+          files="src/background/utils/integrity/checksums.rs src/background/utils/updater.rs"
+          old="$(sed -n 's/.*MINISIGN_PUBLIC_KEY: &str = "\([^"]*\)".*/\1/p' src/background/utils/integrity/checksums.rs)"
+          test -n "$old" && test -n "$new"
+          for f in $files; do grep -qF "$old" "$f"; done
+          sed -i "s|$old|$new|" $files
+          for f in $files; do grep -qF "$new" "$f"; done
+          echo "OLD_PUBLIC_KEY=$old" >> "$GITHUB_ENV"
+          echo "NEW_PUBLIC_KEY=$new" >> "$GITHUB_ENV"
 
       - name: Build Hook DLL
         run: cargo build --release --target $env:TARGET -p sluhk
@@ -111,6 +122,24 @@ jobs:
         shell: pwsh
         run: Get-ChildItem "target/$env:TARGET/release/*.exe","target/$env:TARGET/release/*.dll","target/$env:TARGET/release/bundle/nsis/*.exe" | Get-FileHash | Format-Table Hash,Path -AutoSize | Out-String -Width 220
 
+      - name: Check the signature like Seelen does at start-up
+        shell: bash
+        run: |
+          out=target/$TARGET/release
+          grep -qaF "$NEW_PUBLIC_KEY" "$out/seelen-ui.exe"
+          if grep -qaF "$OLD_PUBLIC_KEY" "$out/seelen-ui.exe"; then echo "old key still inside"; exit 1; fi
+          mkdir -p libs/utils/examples
+          cat > libs/utils/examples/check_sums.rs <<'EOF'
+          fn main() {
+              let args: Vec<String> = std::env::args().collect();
+              let data = std::fs::read(&args[1]).unwrap();
+              let signature = std::fs::read_to_string(&args[2]).unwrap();
+              slu_utils::signature::verify_minisign(&data, &signature, &args[3]).unwrap();
+              println!("signature is valid");
+          }
+          EOF
+          cargo run --locked -q -p slu-utils --example check_sums -- "$out/SHA256SUMS" "$out/SHA256SUMS.sig" "$NEW_PUBLIC_KEY"
+
       - uses: actions/upload-artifact@v4
         with:
           name: seelen-darkstar-x64
@@ -118,3 +147,22 @@ jobs:
           path: |
             target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
             target/x86_64-pc-windows-msvc/release/SHA256SUMS
+
+      # Installs and starts the result on this throwaway machine.
+      - name: Try the installer
+        continue-on-error: true
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem "target/$env:TARGET/release/bundle/nsis/*.exe" | Select-Object -First 1
+          $p = Start-Process $setup.FullName -ArgumentList '/S' -PassThru
+          if (-not $p.WaitForExit(240000)) { throw 'The installer did not finish' }
+          "Installer exit code: $($p.ExitCode)"
+          $dir = Join-Path $env:ProgramFiles 'Seelen/Seelen UI'
+          Get-ChildItem $dir -File | Format-Table Name, Length -AutoSize | Out-String
+          Get-ScheduledTask -TaskPath '\Seelen\' -ErrorAction SilentlyContinue | Format-Table TaskName, State | Out-String
+          Start-Process (Join-Path $dir 'seelen-ui.exe')
+          Start-Sleep 45
+          Get-Process seelen-ui, slu-service -ErrorAction SilentlyContinue | Format-Table Name, Id, StartTime | Out-String
+          Get-ChildItem "$env:LOCALAPPDATA/com.seelen.seelen-ui" -Recurse -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object { "== $($_.Name)"; Get-Content $_.FullName -Tail 80 }
+          if (-not (Get-Process seelen-ui -ErrorAction SilentlyContinue)) { throw 'Seelen is not running' }
