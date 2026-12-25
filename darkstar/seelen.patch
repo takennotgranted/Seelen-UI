@@ -1,0 +1,787 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index dc73c782..7a14240f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -7426,7 +7426,6 @@ checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
+ [[package]]
+ name = "win-hotkeys"
+ version = "0.5.1"
+-source = "git+https://github.com/Seelen-Inc/windows-keyboard-hook.git#9123179fab1aa932a3eccc7c19848f3435989154"
+ dependencies = [
+  "arc-swap",
+  "crossbeam-channel",
+diff --git a/Cargo.toml b/Cargo.toml
+index e5c92e63..870d0a23 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -85,7 +85,7 @@ uuid = "1.20.0"
+ walkdir = "2.5.0"
+ webview2-com = "0.39.1"
+ widestring = "1.2.1"
+-win-hotkeys = { git = "https://github.com/Seelen-Inc/windows-keyboard-hook.git", features = ["serde"] }
++win-hotkeys = { path = "libs/win-hotkeys", features = ["serde"] }
+ win-screenshot = "4.0.14"
+ windows = "0.62.2"
+ windows-collections = "0.3.2"
+diff --git a/libs/core/src/handlers/commands.rs b/libs/core/src/handlers/commands.rs
+index 82386c88..0a0b8a78 100644
+--- a/libs/core/src/handlers/commands.rs
++++ b/libs/core/src/handlers/commands.rs
+@@ -556,6 +556,24 @@ slu_commands_declaration! {
+             #[serde(alias = "hwnd")]
+             id: WindowIdentity
+         ),
++    WegMaximizeWindow =
++        @webview()
++        @fallible()
++        weg_maximize_window(id: WindowIdentity),
++    WegCanQuitApp =
++        @webview()
++        @fallible()
++        weg_can_quit_app(
++            path: std::path::PathBuf,
++            windows: Vec<WindowIdentity>
++        ) -> bool,
++    WegQuitApp =
++        @webview()
++        @fallible()
++        weg_quit_app(
++            path: std::path::PathBuf,
++            windows: Vec<WindowIdentity>
++        ),
+     WegToggleWindowState =
+         @webview()
+         @fallible()
+diff --git a/libs/core/src/state/settings/mod.rs b/libs/core/src/state/settings/mod.rs
+index f45d253d..11f67d7f 100644
+--- a/libs/core/src/state/settings/mod.rs
++++ b/libs/core/src/state/settings/mod.rs
+@@ -578,7 +578,8 @@ impl Default for Settings {
+             backup_sync_enabled: true,
+             suspend_on_game_mode: false,
+             unlock_shortcuts: false,
+-            season_events: true,
++            // private build: seasonal takeovers only when turned on in Settings > Extras
++            season_events: false,
+         }
+     }
+ }
+diff --git a/libs/ui/svelte/components/Wallpaper/components/VideoWallpaper.svelte b/libs/ui/svelte/components/Wallpaper/components/VideoWallpaper.svelte
+index 5c409229..cde93f82 100644
+--- a/libs/ui/svelte/components/Wallpaper/components/VideoWallpaper.svelte
++++ b/libs/ui/svelte/components/Wallpaper/components/VideoWallpaper.svelte
+@@ -9,6 +9,9 @@
+   const MAX_RETRIES = 3;
+   const WAITING_TIMEOUT_MS = 3000;
+   const STALL_CHECK_INTERVAL_MS = 5000;
++  // Reloading blanks the wallpaper for a moment, so a single low reading (e.g. the loop
++  // restarting) is not enough to do it.
++  const STALLED_CHECKS_TO_RECOVER = 2;
+   const RETRY_RESET_MS = 15000;
+ 
+   let videoElement: HTMLVideoElement | undefined = $state();
+@@ -17,7 +20,9 @@
+   let stallCheckInterval: ReturnType<typeof setInterval> | undefined;
+ 
+   let retryCount = 0;
+-  let lastTimeUpdate = 0;
++  // Position seen by the previous stall check; only the check itself may write it.
++  let lastCheckedTime = -1;
++  let stalledChecks = 0;
+   let isLoaded = false;
+   // Guards against overlapping doReload() calls from waiting/stalled/stallCheck firing in parallel.
+   let isReloading = false;
+@@ -60,15 +65,20 @@
+   function startStallCheck() {
+     if (stallCheckInterval) clearInterval(stallCheckInterval);
+     stallCheckInterval = setInterval(() => {
+-      if (!videoElement || paused || !isLoaded || isReloading) return;
++      if (!videoElement || paused || !isLoaded || isReloading) {
++        lastCheckedTime = -1;
++        stalledChecks = 0;
++        return;
++      }
+       const currentTime = videoElement.currentTime;
+-      if (
+-        Math.abs(currentTime - lastTimeUpdate) < 0.01 &&
+-        videoElement.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
+-      ) {
++      const isStalled = Math.abs(currentTime - lastCheckedTime) < 0.01 &&
++        videoElement.readyState < HTMLMediaElement.HAVE_FUTURE_DATA;
++      lastCheckedTime = currentTime;
++      stalledChecks = isStalled ? stalledChecks + 1 : 0;
++      if (stalledChecks >= STALLED_CHECKS_TO_RECOVER) {
++        stalledChecks = 0;
+         tryRecover("stall-check");
+       }
+-      lastTimeUpdate = currentTime;
+     }, STALL_CHECK_INTERVAL_MS);
+   }
+ 
+@@ -84,14 +94,22 @@
+     }
+   });
+ 
+-  function handleWaiting() {
+-    if (waitingTimeout) clearTimeout(waitingTimeout);
++  // Reloads only if the video is still stuck at the same position after the timeout.
++  function recoverIfStuck(source: string) {
++    if (!videoElement || paused || waitingTimeout) return;
++    const stuckAt = videoElement.currentTime;
+     waitingTimeout = setTimeout(() => {
+       waitingTimeout = undefined;
+-      tryRecover("waiting");
++      if (!videoElement || paused || videoElement.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) return;
++      if (Math.abs(videoElement.currentTime - stuckAt) >= 0.01) return;
++      tryRecover(source);
+     }, WAITING_TIMEOUT_MS);
+   }
+ 
++  function handleWaiting() {
++    recoverIfStuck("waiting");
++  }
++
+   function handlePlaying() {
+     if (waitingTimeout) {
+       clearTimeout(waitingTimeout);
+@@ -109,7 +127,7 @@
+     if (!videoElement) return;
+     // stalled fires when the buffer is full too; only intervene if readyState is also low.
+     if (videoElement.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) return;
+-    tryRecover("stalled");
++    recoverIfStuck("stalled");
+   }
+ 
+   function handleCanPlay() {
+@@ -145,10 +163,6 @@
+     }
+   }
+ 
+-  function handleTimeUpdate() {
+-    if (videoElement) lastTimeUpdate = videoElement.currentTime;
+-  }
+-
+   // Reset all recovery state when the video source changes.
+   $effect(() => {
+     videoSrc; // tracked dependency
+@@ -161,7 +175,8 @@
+       retryResetTimeout = undefined;
+     }
+     retryCount = 0;
+-    lastTimeUpdate = 0;
++    lastCheckedTime = -1;
++    stalledChecks = 0;
+     isLoaded = false;
+     isReloading = false;
+     pendingSeekTime = null;
+@@ -211,7 +226,6 @@
+   onstalled={handleStalled}
+   oncanplay={handleCanPlay}
+   onerror={handleError}
+-  ontimeupdate={handleTimeUpdate}
+ >
+ </video>
+ 
+diff --git a/src/background/utils/updater.rs b/src/background/utils/updater.rs
+index 4fa81441..18d3bd02 100644
+--- a/src/background/utils/updater.rs
++++ b/src/background/utils/updater.rs
+@@ -11,12 +11,15 @@ use crate::{
+ 
+ pub static SIGN_PUB_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ4QjU1RUI0NEM0NzBERUIKUldUckRVZE10RjYxU0lpaERvdklYL05DVlg0Sk9EVngvaEgzZjMvU1NNemJTZXZ1K0dNVXU3ZkQK";
+ 
++/// This is a private build: an official update would replace it and drop its changes.
++const OFFICIAL_UPDATES_ENABLED: bool = false;
++
+ pub async fn check_for_updates() -> Result<Option<Update>> {
+     // Only the NSIS installer build self-updates through the Tauri updater: every other
+     // distribution (MSIX via the Store, Steam, portable) updates by other means, and a fixed
+     // WebView2 runtime can't be carried by the updater. `is_dev` is kept explicit for clarity
+     // (a dev run is never an NSIS install anyway).
+-    if !was_installed_using_nsis() || has_fixed_runtime() {
++    if !OFFICIAL_UPDATES_ENABLED || !was_installed_using_nsis() || has_fixed_runtime() {
+         return Ok(None);
+     }
+ 
+diff --git a/src/background/widgets/weg/handler.rs b/src/background/widgets/weg/handler.rs
+index 61d1b329..e09ba001 100644
+--- a/src/background/widgets/weg/handler.rs
++++ b/src/background/widgets/weg/handler.rs
+@@ -14,6 +14,8 @@ use crate::{
+     widgets::permissions::{WidgetPerm, request_widget_permission},
+ };
+ 
++use super::quit;
++
+ impl crate::tauri_handlers::Handlers {
+     pub fn weg_close_app(webview: tauri::WebviewWindow, id: WindowIdentity) -> Result<()> {
+         request_widget_permission(&webview, WidgetPerm::ManageAppWindows)?;
+@@ -26,6 +28,31 @@ impl crate::tauri_handlers::Handlers {
+         Window::try_from(&id)?.process().kill()
+     }
+ 
++    pub fn weg_maximize_window(webview: tauri::WebviewWindow, id: WindowIdentity) -> Result<()> {
++        request_widget_permission(&webview, WidgetPerm::ManageAppWindows)?;
++        let window = Window::try_from(&id)?;
++        window.set_state(WindowState::Maximized)?;
++        window.focus()
++    }
++
++    pub fn weg_can_quit_app(
++        webview: tauri::WebviewWindow,
++        path: PathBuf,
++        windows: Vec<WindowIdentity>,
++    ) -> Result<bool> {
++        request_widget_permission(&webview, WidgetPerm::ManageAppWindows)?;
++        quit::can_quit(&path, &windows)
++    }
++
++    pub fn weg_quit_app(
++        webview: tauri::WebviewWindow,
++        path: PathBuf,
++        windows: Vec<WindowIdentity>,
++    ) -> Result<()> {
++        request_widget_permission(&webview, WidgetPerm::KillProcesses)?;
++        quit::quit(&path, &windows)
++    }
++
+     pub fn weg_toggle_window_state(
+         webview: tauri::WebviewWindow,
+         id: WindowIdentity,
+diff --git a/src/background/widgets/weg/mod.rs b/src/background/widgets/weg/mod.rs
+index 50338830..a61ab129 100644
+--- a/src/background/widgets/weg/mod.rs
++++ b/src/background/widgets/weg/mod.rs
+@@ -1,5 +1,6 @@
+ pub mod cli;
+ pub mod handler;
++mod quit;
+ #[cfg(windows)]
+ mod windows;
+ 
+@@ -42,6 +43,20 @@ impl SeelenWeg {
+         let _ = ServicePipe::request(SvcAction::HideNativeTaskbar);
+     }
+ 
++    /// Explorer can show the native taskbar again on unlock without an event we listen to, and it
++    /// can do it late, so the hide is requested a few times.
++    pub fn hide_native_taskbar_after_unlock() {
++        std::thread::spawn(|| {
++            for delay in [0, 5, 10, 15] {
++                std::thread::sleep(std::time::Duration::from_secs(delay));
++                if !FULL_STATE.load().is_weg_enabled() {
++                    return;
++                }
++                Self::hide_native_taskbar();
++            }
++        });
++    }
++
+     pub fn restore_native_taskbar() -> Result<()> {
+         // Best effort: the service detaches the guard again before restoring the taskbar.
+         #[cfg(windows)]
+diff --git a/src/background/widgets/weg/quit.rs b/src/background/widgets/weg/quit.rs
+new file mode 100644
+index 00000000..df46ce5c
+--- /dev/null
++++ b/src/background/widgets/weg/quit.rs
+@@ -0,0 +1,245 @@
++//! "Quit" of the dock menu: closes an app together with the part it keeps in the background
++//! (e.g. in the system tray) once its windows are closed.
++//!
++//! It never force closes a process that still has a window on screen, so an app asking to save
++//! changes is always answered by the user.
++
++use std::{
++    collections::HashSet,
++    path::{Path, PathBuf},
++    time::{Duration, Instant},
++};
++
++use seelen_core::system_state::WindowIdentity;
++
++use crate::{
++    error::{Result, ResultLogExt},
++    platform::{process::Process, window::Window},
++    utils::spawn_named_thread,
++    windows_api::WindowsApi,
++};
++
++/// Programs shared by unrelated apps or by the system: only their windows are closed.
++const SHARED_PROGRAMS: [&str; 24] = [
++    "applicationframehost.exe",
++    "bash.exe",
++    "cmd.exe",
++    "conhost.exe",
++    "consent.exe",
++    "dllhost.exe",
++    "explorer.exe",
++    "java.exe",
++    "javaw.exe",
++    "mintty.exe",
++    "mmc.exe",
++    "msedgewebview2.exe",
++    "node.exe",
++    "openconsole.exe",
++    "powershell.exe",
++    "pwsh.exe",
++    "python.exe",
++    "pythonw.exe",
++    "rundll32.exe",
++    "seelen-ui.exe",
++    "slu-service.exe",
++    "svchost.exe",
++    "windowsterminal.exe",
++    "wscript.exe",
++];
++
++const POLL_INTERVAL: Duration = Duration::from_millis(500);
++/// Time given to the app to finish on its own once its last window is gone.
++const EXIT_GRACE: Duration = Duration::from_secs(10);
++/// Windows still open after this time mean that the user decided to keep the app.
++const GIVE_UP_AFTER: Duration = Duration::from_secs(60);
++
++/// A process that can't be confused with a newer one that reused its id.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++struct Target {
++    pid: u32,
++    created_at: u64,
++}
++
++impl Target {
++    fn from_window(window: &Window) -> Option<Self> {
++        let process = window.process();
++        if is_shared_program(&process.exe_path().ok()?) {
++            return None;
++        }
++        Some(Self {
++            pid: process.id(),
++            created_at: process.created_at().ok()?,
++        })
++    }
++
++    fn is_running(&self) -> bool {
++        Process::from_id(self.pid)
++            .created_at()
++            .is_ok_and(|created_at| created_at == self.created_at)
++    }
++}
++
++fn is_shared_program(path: &Path) -> bool {
++    path.file_name().is_none_or(|name| {
++        SHARED_PROGRAMS.contains(&name.to_string_lossy().to_lowercase().as_str())
++    })
++}
++
++fn is_same_path(a: &Path, b: &Path) -> bool {
++    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
++}
++
++/// Items can be pinned by their shortcut instead of by their program.
++fn program_path(path: &Path) -> Option<PathBuf> {
++    let is_link = path
++        .extension()
++        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
++    if !is_link {
++        return Some(path.to_path_buf());
++    }
++    WindowsApi::resolve_lnk_target(path)
++        .ok()
++        .map(|(target, _, _)| target)
++}
++
++/// On screen or in another virtual desktop; ignores the empty windows used as helpers.
++fn is_open(window: &Window) -> bool {
++    window.is_visible()
++        && window.outer_rect().is_ok_and(|rect| {
++            window.is_minimized() || (rect.right - rect.left > 1 && rect.bottom - rect.top > 1)
++        })
++}
++
++fn open_windows_of(targets: &HashSet<Target>) -> Result<Vec<Window>> {
++    Ok(Window::enumerate()?
++        .into_iter()
++        .filter(|w| is_open(w) && targets.iter().any(|t| t.pid == w.process_id()))
++        .collect())
++}
++
++/// Processes of the program that run without any open window.
++fn background_targets(path: &Path) -> Result<HashSet<Target>> {
++    let Some(program) = program_path(path) else {
++        return Ok(HashSet::new());
++    };
++    if is_shared_program(&program) {
++        return Ok(HashSet::new());
++    }
++    // apps living in the tray own hidden windows, that is enough to find them
++    let mut seen = HashSet::new();
++    let mut targets = HashSet::new();
++    for window in Window::enumerate()? {
++        if !seen.insert(window.process_id()) {
++            continue;
++        }
++        let is_program = window
++            .exe_path()
++            .is_ok_and(|exe| is_same_path(&exe, &program));
++        if is_program && let Some(target) = Target::from_window(&window) {
++            targets.insert(target);
++        }
++    }
++    // it is open as another item of the dock (e.g. other profile of a browser)
++    if !open_windows_of(&targets)?.is_empty() {
++        return Ok(HashSet::new());
++    }
++    Ok(targets)
++}
++
++fn resolve_windows(ids: &[WindowIdentity]) -> Vec<Window> {
++    ids.iter()
++        .filter_map(|id| Window::try_from(id).ok())
++        .collect()
++}
++
++pub fn can_quit(path: &Path, ids: &[WindowIdentity]) -> Result<bool> {
++    if ids.is_empty() {
++        return Ok(!background_targets(path)?.is_empty());
++    }
++    Ok(resolve_windows(ids)
++        .iter()
++        .any(|w| Target::from_window(w).is_some()))
++}
++
++pub fn quit(path: &Path, ids: &[WindowIdentity]) -> Result<()> {
++    if ids.is_empty() {
++        for target in background_targets(path)? {
++            log::info!("Quitting background process {}", target.pid);
++            Process::from_id(target.pid).kill().log_error();
++        }
++        return Ok(());
++    }
++
++    let windows = resolve_windows(ids);
++    let mut targets: HashSet<Target> = windows.iter().filter_map(Target::from_window).collect();
++    // A process can be shared with windows of other dock items (e.g. browser profiles and web
++    // apps): those must stay open, so nothing is force closed then.
++    let has_other_windows = open_windows_of(&targets)?
++        .iter()
++        .any(|w| w.owner().is_none() && !windows.contains(w));
++    if has_other_windows {
++        targets.clear();
++    }
++
++    for window in &windows {
++        window.close().log_error();
++    }
++    if !targets.is_empty() {
++        spawn_named_thread("Quit App", move || finish_quit(targets).log_error());
++    }
++    Ok(())
++}
++
++/// Waits for the windows to be closed, and then ends what is still running.
++fn finish_quit(mut targets: HashSet<Target>) -> Result<()> {
++    let started = Instant::now();
++    let mut closed_since: Option<Instant> = None;
++    loop {
++        std::thread::sleep(POLL_INTERVAL);
++        targets.retain(Target::is_running);
++        if targets.is_empty() {
++            return Ok(());
++        }
++        if !open_windows_of(&targets)?.is_empty() {
++            if started.elapsed() > GIVE_UP_AFTER {
++                log::info!("Quit cancelled, the app still has open windows");
++                return Ok(());
++            }
++            closed_since = None;
++            continue;
++        }
++        if closed_since.get_or_insert_with(Instant::now).elapsed() >= EXIT_GRACE {
++            break;
++        }
++    }
++    for target in targets {
++        log::info!("Quitting background process {}", target.pid);
++        Process::from_id(target.pid).kill().log_error();
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn shared_programs_are_never_quit() {
++        assert!(is_shared_program(Path::new("C:\\Windows\\Explorer.EXE")));
++        assert!(is_shared_program(Path::new("C:\\Python312\\python.exe")));
++        assert!(!is_shared_program(Path::new("C:\\Steam\\steam.exe")));
++        assert!(is_shared_program(Path::new("")));
++    }
++
++    #[test]
++    fn paths_are_compared_ignoring_case() {
++        assert!(is_same_path(
++            Path::new("C:\\Steam\\steam.exe"),
++            Path::new("c:\\steam\\Steam.exe")
++        ));
++        assert!(!is_same_path(
++            Path::new("C:\\App\\app-1\\a.exe"),
++            Path::new("C:\\App\\app-2\\a.exe")
++        ));
++    }
++}
+diff --git a/src/background/windows_api/event_window.rs b/src/background/windows_api/event_window.rs
+index 6f25de64..62155287 100644
+--- a/src/background/windows_api/event_window.rs
++++ b/src/background/windows_api/event_window.rs
+@@ -30,7 +30,7 @@ use crate::{
+     event_manager,
+     platform::session,
+     utils::spawn_named_thread,
+-    widgets::manager::WIDGET_MANAGER,
++    widgets::{manager::WIDGET_MANAGER, weg::SeelenWeg},
+ };
+ 
+ use super::WindowsApi;
+@@ -210,6 +210,7 @@ impl BgWindowProc {
+                     {
+                         session::set_locked(false);
+                         log::info!("Session unlocked");
++                        SeelenWeg::hide_native_taskbar_after_unlock();
+                     }
+                     _ => {}
+                 }
+diff --git a/src/service/modules/hotkeys/application/mod.rs b/src/service/modules/hotkeys/application/mod.rs
+index 8c528036..1608a8af 100644
+--- a/src/service/modules/hotkeys/application/mod.rs
++++ b/src/service/modules/hotkeys/application/mod.rs
+@@ -44,6 +44,10 @@ impl HotkeysManager {
+         self.platform.stop();
+     }
+ 
++    pub fn refresh(&self) {
++        self.platform.refresh();
++    }
++
+     pub async fn start_recording(&self) -> Result<()> {
+         send_recording_to_app(Some(vec![])).await?;
+         self.platform.start_recording(|event| {
+diff --git a/src/service/modules/hotkeys/application/windows.rs b/src/service/modules/hotkeys/application/windows.rs
+index fb19b989..27d17205 100644
+--- a/src/service/modules/hotkeys/application/windows.rs
++++ b/src/service/modules/hotkeys/application/windows.rs
+@@ -67,6 +67,10 @@ impl HotkeysSystem for WindowsHotkeys {
+         HotkeyManager::stop_keyboard_capturing();
+     }
+ 
++    fn refresh(&self) {
++        HotkeyManager::refresh_keyboard_capturing();
++    }
++
+     fn start_recording<F>(&self, on_event: F) -> Result<()>
+     where
+         F: Fn(RecordingEvent) + Send + Sync + 'static,
+diff --git a/src/service/modules/hotkeys/domain.rs b/src/service/modules/hotkeys/domain.rs
+index ce6f2e44..33b22bf4 100644
+--- a/src/service/modules/hotkeys/domain.rs
++++ b/src/service/modules/hotkeys/domain.rs
+@@ -17,6 +17,9 @@ pub trait HotkeysSystem: Sized + Send + Sync {
+     /// Stops capturing the keyboard: no shortcut is triggered anymore.
+     fn stop(&self);
+ 
++    /// Captures the keyboard again, in case the OS silently dropped the capture.
++    fn refresh(&self);
++
+     /// Takes the keyboard to record a new shortcut: keys are not delivered to the other apps
+     /// and no shortcut is triggered until the recording finishes, reported through `on_event`.
+     fn start_recording<F>(&self, on_event: F) -> Result<()>
+diff --git a/src/service/modules/lifecycle/application/mod.rs b/src/service/modules/lifecycle/application/mod.rs
+index c2f35b55..cbb4cd7e 100644
+--- a/src/service/modules/lifecycle/application/mod.rs
++++ b/src/service/modules/lifecycle/application/mod.rs
+@@ -3,7 +3,10 @@ mod windows;
+ 
+ use std::sync::LazyLock;
+ 
+-use crate::{log_error, modules::app_management::AppManager};
++use crate::{
++    log_error,
++    modules::{app_management::AppManager, hotkeys::HotkeysManager, taskbar::TaskbarManager},
++};
+ 
+ use super::domain::{LifecycleEvent, LifecycleSystem};
+ 
+@@ -38,7 +41,11 @@ impl LifecycleManager {
+     fn onplatform_event(event: LifecycleEvent) {
+         match event {
+             LifecycleEvent::Suspending => AppManager::instance().on_system_suspend(),
+-            LifecycleEvent::Resumed => AppManager::instance().on_system_resume(),
++            LifecycleEvent::Resumed => {
++                AppManager::instance().on_system_resume();
++                TaskbarManager::instance().hide_after_wake();
++                HotkeysManager::instance().refresh();
++            }
+             LifecycleEvent::EndSession => {
+                 // Reacting here lets us exit promptly instead of idling in the exit channel
+                 // wait until the OS times out and force-kills us (reported as a hang).
+diff --git a/src/service/modules/taskbar/application/mod.rs b/src/service/modules/taskbar/application/mod.rs
+index b7d39d9b..666063ae 100644
+--- a/src/service/modules/taskbar/application/mod.rs
++++ b/src/service/modules/taskbar/application/mod.rs
+@@ -23,11 +23,17 @@ type Platform = windows::WindowsTaskbar;
+ const HIDE_PASS_DELAYS_MS: [u64; 14] =
+     [0, 50, 50, 50, 50, 50, 50, 50, 50, 50, 250, 500, 1000, 2000];
+ 
++/// When to hide the taskbar again after a wake up or an unlock. Explorer can show it once the
++/// displays are back, long after a single hide pass is over.
++const AFTER_WAKE_DELAYS_SECS: [u64; 4] = [0, 5, 10, 15];
++
+ pub struct TaskbarManager {
+     platform: Platform,
+     /// Tracks whether we actually hid the native taskbar, so we only restore it
+     /// when it was hidden by us (avoids unnecessary restores on settings changes/shutdown).
+     hidden: AtomicBool,
++    /// The hides scheduled after a wake up are still running.
++    waking: AtomicBool,
+     /// Signals the hide worker to wake immediately on a new hide or restore request.
+     hide_signal: (Mutex<HideWorkerState>, Condvar),
+ }
+@@ -42,6 +48,7 @@ impl TaskbarManager {
+         Self {
+             platform: Platform::create(),
+             hidden: AtomicBool::new(false),
++            waking: AtomicBool::new(false),
+             hide_signal: (Mutex::new(HideWorkerState::default()), Condvar::new()),
+         }
+     }
+@@ -60,6 +67,24 @@ impl TaskbarManager {
+         std::thread::spawn(move || self.run_hide_worker());
+     }
+ 
++    /// Hides the taskbar again after a wake up or an unlock, only if it was hidden by us.
++    pub fn hide_after_wake(&'static self) {
++        if !self.is_hidden() || self.waking.swap(true, Ordering::SeqCst) {
++            return;
++        }
++        std::thread::spawn(move || {
++            for delay in AFTER_WAKE_DELAYS_SECS {
++                std::thread::sleep(Duration::from_secs(delay));
++                // restored meanwhile (dock disabled or quit)
++                if !self.is_hidden() {
++                    break;
++                }
++                self.hide();
++            }
++            self.waking.store(false, Ordering::SeqCst);
++        });
++    }
++
+     pub fn restore(&self) -> Result<()> {
+         if self
+             .hidden
+diff --git a/src/ui/svelte/weg/appMenu.ts b/src/ui/svelte/weg/appMenu.ts
+index abcea992..c91e0a3d 100644
+--- a/src/ui/svelte/weg/appMenu.ts
++++ b/src/ui/svelte/weg/appMenu.ts
+@@ -52,6 +52,11 @@ Widget.self.webview.listen(onAppMenuClick, ({ payload }) => {
+     navigator.clipboard.writeText(JSON.stringify(windows.map((w) => w.id.split("_")[0])));
+   } else if (key === "close") {
+     windows.forEach((w) => invoke(SeelenCommand.WegCloseApp, { id: w.id }));
++  } else if (key === "maximize") {
++    const target = pickWindowToMaximize(windows);
++    if (target) invoke(SeelenCommand.WegMaximizeWindow, { id: target.id }).catch(console.error);
++  } else if (key === "quit") {
++    invoke(SeelenCommand.WegQuitApp, { path: item.path, windows: windows.map((w) => w.id) }).catch(console.error);
+   } else if (key === "kill") {
+     windows.forEach((w) => invoke(SeelenCommand.WegKillApp, { id: w.id }));
+   } else if (key === "edit_app_icon") {
+@@ -84,15 +89,31 @@ async function refreshOpenMenu(args: MenuArgs) {
+   openUserApplicationContextMenu(args);
+ }
+ 
+-export function openUserApplicationContextMenu(args: MenuArgs) {
++/** The most recently used window that is not maximized yet. */
++function pickWindowToMaximize(windows: UserAppWindow[]): UserAppWindow | undefined {
++  return windows
++    .filter((w) => !w.isZoomed)
++    .toSorted((a, b) => b.lastForegroundAt - a.lastForegroundAt)[0];
++}
++
++export async function openUserApplicationContextMenu(args: MenuArgs) {
+   current = args;
++  const canQuit = await invoke(SeelenCommand.WegCanQuitApp, {
++    path: args.item.path,
++    windows: args.windows.map((w) => w.id),
++  }).catch(() => false);
++  // another menu was requested meanwhile
++  if (current !== args) return;
+   invoke(SeelenCommand.TriggerContextMenu, {
+-    menu: buildUserApplicationContextMenu(args),
++    menu: buildUserApplicationContextMenu(args, canQuit),
+     forwardTo: null,
+   }).catch(console.error);
+ }
+ 
+-function buildUserApplicationContextMenu({ t, item, windows, alignX, alignY }: MenuArgs): ContextMenu {
++function buildUserApplicationContextMenu(
++  { t, item, windows, alignX, alignY }: MenuArgs,
++  canQuit: boolean,
++): ContextMenu {
+   const items: ContextMenuItem[] = [];
+ 
+   for (const category of jumpListsState.get(item)?.categories ?? []) {
+@@ -200,6 +221,16 @@ function buildUserApplicationContextMenu({ t, item, windows, alignX, alignY }: M
+       });
+     }
+ 
++    if (pickWindowToMaximize(windows)) {
++      items.push({
++        type: "Item",
++        key: "maximize",
++        icon: "BiWindow",
++        label: t("app_menu.maximize"),
++        callbackEvent: onAppMenuClick,
++      });
++    }
++
+     items.push({
+       type: "Item",
+       key: "close",
+@@ -222,6 +253,18 @@ function buildUserApplicationContextMenu({ t, item, windows, alignX, alignY }: M
+     }
+   }
+ 
++  if (canQuit) {
++    if (!windows.length) items.push({ type: "Separator" });
++    items.push({
++      type: "Item",
++      key: "quit",
++      icon: "IoPower",
++      label: t("app_menu.quit"),
++      callbackEvent: onAppMenuClick,
++      danger: true,
++    });
++  }
++
+   return { identifier, items, alignX, alignY };
+ }
+ 
+diff --git a/src/ui/svelte/weg/i18n/translations/en.yml b/src/ui/svelte/weg/i18n/translations/en.yml
+index 63fef7a4..66d0bc3d 100644
+--- a/src/ui/svelte/weg/i18n/translations/en.yml
++++ b/src/ui/svelte/weg/i18n/translations/en.yml
+@@ -12,11 +12,13 @@ app_menu:
+   jump_list_unpin: Unpin from this list
+   kill: Kill Process
+   kill_multiple: Kill All Processes
++  maximize: Maximize
+   open_file_location: Open File Location
+   pin: Pin
+   pin_to_center: Pin to Center
+   pin_to_left: Pin to Left
+   pin_to_right: Pin to Right
++  quit: Quit
+   run_as: Run as Administrator
+   unpin: Unpin
+ context_menu:

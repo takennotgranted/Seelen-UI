@@ -1,0 +1,244 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index e88e189..d20f461 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -15,15 +15,6 @@ edition = "2021"
+ default-target = "x86_64-pc-windows-msvc"
+ targets = ["aarch64-pc-windows-msvc", "i686-pc-windows-msvc", "x86_64-pc-windows-msvc"]
+ 
+-[dev-dependencies]
+-criterion = { version = "0.6.0", features = ["html_reports"] }
+-serde_test = "*"
+-serde_json = "*"
+-
+-[[bench]]
+-name = "my_benchmark"
+-harness = false
+-
+ [dependencies]
+ windows = { version = "0.60", features = [
+     "Win32_Foundation",
+diff --git a/src/hook.rs b/src/hook.rs
+index f811046..782ca42 100644
+--- a/src/hook.rs
++++ b/src/hook.rs
+@@ -18,9 +18,10 @@ use windows::Win32::{
+             KEYEVENTF_KEYUP, VIRTUAL_KEY,
+         },
+         WindowsAndMessaging::{
+-            CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
+-            TranslateMessage, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+-            WM_SYSKEYDOWN, WM_SYSKEYUP,
++            CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
++            SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT,
++            MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
++            WM_SYSKEYUP, WM_TIMER,
+         },
+     },
+ };
+@@ -30,13 +31,19 @@ use crate::{
+     events::{KeyAction, KeyboardInputEvent},
+     log_on_dev,
+     manager::HotkeyManager,
+-    state::KeyboardState,
++    state::{is_phantom_key, KeyboardState},
+     VKey,
+ };
+ 
+ /// Unassigned Virtual Key code used to suppress Windows Key events.
+ const SILENT_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+ 
++/// Asks the hook thread to install the hook again.
++const WM_REFRESH_HOOK: u32 = WM_APP + 1;
++/// Windows silently removes a low level hook that answered too slowly (e.g. under heavy load or
++/// right after a wake up) and never tells the owner, so it is installed again periodically.
++const REFRESH_INTERVAL_MS: u32 = 5 * 60 * 1000;
++
+ static STARTED: AtomicBool = AtomicBool::new(false);
+ static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+ 
+@@ -57,21 +64,36 @@ pub fn start() -> Result<thread::JoinHandle<()>> {
+ 
+     let (tx, rx) = crossbeam_channel::unbounded::<bool>();
+     let handle = thread::spawn(move || unsafe {
+-        let Ok(_keyborad_handle) =
+-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0)
++        let Ok(mut hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0)
+         else {
+             tx.send(false).unwrap();
+             return;
+         };
+ 
++        // creates the message queue, so messages posted from now on are not lost
++        let mut msg = MSG::default();
++        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
++        HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
++        SetTimer(None, 0, REFRESH_INTERVAL_MS, None);
+         tx.send(true).unwrap();
+-        HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::Relaxed);
+ 
+-        let mut msg = MSG::default();
+-        while GetMessageW(&mut msg, None, 0, 0).into() {
++        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
++            if msg.hwnd.is_invalid() && matches!(msg.message, WM_REFRESH_HOOK | WM_TIMER) {
++                // The new one is installed first, so there is no moment without a hook. Events
++                // are only delivered while this thread waits for messages: none is seen twice.
++                if let Ok(new_hook) =
++                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0)
++                {
++                    // fails when Windows already removed it, which is the case being repaired
++                    let _ = UnhookWindowsHookEx(hook);
++                    hook = new_hook;
++                }
++                continue;
++            }
+             let _ = TranslateMessage(&msg);
+             DispatchMessageW(&msg);
+         }
++        let _ = UnhookWindowsHookEx(hook);
+     });
+ 
+     if rx.recv()? {
+@@ -83,8 +105,9 @@ pub fn start() -> Result<thread::JoinHandle<()>> {
+ }
+ 
+ pub fn stop() {
+-    let thread_id = HOOK_THREAD_ID.load(Ordering::Relaxed);
+-    if !STARTED.load(Ordering::Relaxed) || thread_id == 0 {
++    // cleared here so the hook can be started again later
++    let thread_id = HOOK_THREAD_ID.swap(0, Ordering::SeqCst);
++    if !STARTED.swap(false, Ordering::SeqCst) || thread_id == 0 {
+         return;
+     }
+     unsafe {
+@@ -92,6 +115,27 @@ pub fn stop() {
+     }
+ }
+ 
++/// Whether the hook thread is running.
++pub fn is_started() -> bool {
++    STARTED.load(Ordering::SeqCst)
++}
++
++/// Installs the hook again, in case Windows removed it. Does nothing when it is not started.
++pub fn refresh() {
++    let thread_id = HOOK_THREAD_ID.load(Ordering::SeqCst);
++    if thread_id == 0 {
++        return;
++    }
++    unsafe {
++        let _ = PostThreadMessageW(
++            thread_id,
++            WM_REFRESH_HOOK,
++            WPARAM::default(),
++            LPARAM::default(),
++        );
++    }
++}
++
+ /// Hook procedure for handling keyboard events.
+ /// https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc
+ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+@@ -106,7 +150,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam:
+     };
+ 
+     let vk_code = event_data.vkCode as u16;
+-    if vk_code == SILENT_KEY.0 {
++    if vk_code == SILENT_KEY.0 || is_phantom_key(vk_code) {
+         return next();
+     }
+ 
+diff --git a/src/manager.rs b/src/manager.rs
+index cd63a43..60f542c 100644
+--- a/src/manager.rs
++++ b/src/manager.rs
+@@ -104,8 +104,18 @@ impl HotkeyManager {
+     /// The handle can be joined to block the calling thread until
+     /// `stop_keyboard_capturing()` is called.
+     pub fn start_keyboard_capturing() -> Result<std::thread::JoinHandle<()>> {
++        if hook::is_started() {
++            hook::refresh();
++            return Err(WHKError::AlreadyStarted);
++        }
++        let handle = hook::start()?;
+         client_executor::start_executor_thread();
+-        hook::start()
++        Ok(handle)
++    }
++
++    /// Installs the keyboard hook again, in case Windows silently removed it.
++    pub fn refresh_keyboard_capturing() {
++        hook::refresh();
+     }
+ 
+     pub(crate) fn process_keyboard_event(event: KeyboardInputEvent) -> KeyAction {
+@@ -171,8 +181,10 @@ impl HotkeyManager {
+ 
+     /// Stops the keyboard hook and cleans up resources.
+     pub fn stop_keyboard_capturing() {
+-        hook::stop();
+-        client_executor::stop_executor_thread();
++        if hook::is_started() {
++            hook::stop();
++            client_executor::stop_executor_thread();
++        }
+     }
+ 
+     pub fn set_global_keyboard_listener<F>(&self, cb: F)
+diff --git a/src/state.rs b/src/state.rs
+index 4182fc3..f538a49 100644
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -4,6 +4,12 @@
+ use crate::{is_stealing_mode, log_on_dev, VKey};
+ use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+ 
++/// Codes that belong to no real key. Some drivers and programs send them, sometimes without ever
++/// releasing them, and a key that looks held forever blocks the single key shortcuts.
++pub fn is_phantom_key(vk_code: u16) -> bool {
++    matches!(vk_code, 0x00 | 0xFF)
++}
++
+ /// Represents a state of pressed keys on a keyboard.
+ /// Can be used to track the current state of the keyboard
+ /// or to represent a keyboard state for hotkeys.
+@@ -30,6 +36,9 @@ impl KeyboardState {
+         }
+ 
+         let key = key.into();
++        if is_phantom_key(key.to_vk_code()) {
++            return;
++        }
+ 
+         // Clear sequence when starting a fresh key press after all keys were released
+         if self.pressing.is_empty() {
+@@ -141,6 +150,29 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn test_phantom_keys_do_not_block_single_key_hotkeys() {
++        let hotkey = crate::Hotkey::from_keys([VKey::LWin])
++            .trigger_timing(crate::TriggerTiming::OnKeyUp)
++            .strict_sequence()
++            .action(|| {})
++            .build();
++        for phantom in [0x00_u16, 0xFF] {
++            let mut keyboard = KeyboardState::new();
++            keyboard.keydown(phantom); // never released
++            keyboard.keydown(VKey::LWin);
++            keyboard.keyup(VKey::LWin);
++            assert!(hotkey.is_trigger_state(&VKey::LWin, &keyboard));
++        }
++
++        // a real key held at the same time still blocks it
++        let mut keyboard = KeyboardState::new();
++        keyboard.keydown(65);
++        keyboard.keydown(VKey::LWin);
++        keyboard.keyup(VKey::LWin);
++        assert!(!hotkey.is_trigger_state(&VKey::LWin, &keyboard));
++    }
++
+     #[test]
+     fn test_keyup() {
+         let mut keyboard = KeyboardState::new();
